@@ -352,6 +352,7 @@ SymbolAnalysisResult analyzeSymbols(const fs::path& path) {
         e.release(); e.reset(saved);
     };
     if(e && elf_kind(e.get())==ELF_K_AR) {
+        r.fileKind=SymbolFileKind::Archive;
         Elf_Cmd cmd=ELF_C_READ;
         for(size_t n=0;n<65536;++n) {
             Elf* member=elf_begin(f.fd,cmd,e.get());
@@ -372,6 +373,7 @@ SymbolAnalysisResult analyzeSymbols(const fs::path& path) {
     }
     if(!e || !gelf_getehdr(e.get(),&eh)) {warn("Invalid ELF header."); return r;}
     if(eh.e_type!=ET_DYN && eh.e_type!=ET_EXEC && eh.e_type!=ET_REL) {r.status=AnalysisStatus::Unsupported; return r;}
+    r.fileKind=eh.e_type==ET_REL?SymbolFileKind::Relocatable:SymbolFileKind::Linked;
     readStatic(e.get(),st.st_size);
     std::vector<GElf_Phdr> loads; std::map<int64_t,uint64_t> tags;
     size_t n=0; elf_getphdrnum(e.get(),&n);

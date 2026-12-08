@@ -10,7 +10,9 @@ struct Symbol {
     std::uint64_t value{}, size{};
     std::uint32_t symbolIndex{}, sectionIndex{};
 };
+enum class SymbolFileKind { Unknown, Archive, Relocatable, Linked };
 struct SymbolAnalysisResult {
+    SymbolFileKind fileKind=SymbolFileKind::Unknown;
     std::vector<Symbol> symbols;
     std::vector<Diagnostic> diagnostics;
     AnalysisStatus status=AnalysisStatus::Complete;
