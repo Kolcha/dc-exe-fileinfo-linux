@@ -252,6 +252,7 @@ AnalysisResult ElfAnalyzer::inspect(const fs::path& path) const {
         }
         if(!namesKnown && !debug) sectionsKnown=false;
     }
+    r.supportsSymbols |= symtab;
     if(eh.e_type == ET_REL) r.kind="Relocatable object";
     else if(eh.e_type == ET_EXEC) r.kind="Executable";
     else if(pie || !interpreter.empty()) r.kind="PIE executable";
@@ -295,6 +296,40 @@ SymbolAnalysisResult analyzeSymbols(const fs::path& path) {
     // All traversal limits are independent of file size: one million symbols,
     // 65536 metadata records, 64 MiB strings, and 256 MiB total decoded names.
     constexpr uint64_t limit=1000000;
+    size_t staticSections=0; elf_getshdrnum(e.get(),&staticSections);
+    if(staticSections>limit) { warn("Section limit exceeded."); staticSections=0; }
+    size_t staticBudget=256*1024*1024;
+    for(size_t si=0;si<staticSections;++si) {
+        auto* sc=elf_getscn(e.get(),si); GElf_Shdr sh{},str{};
+        if(!sc || !gelf_getshdr(sc,&sh) || sh.sh_type!=SHT_SYMTAB) continue;
+        auto* stringsSection=elf_getscn(e.get(),sh.sh_link);
+        auto entry=gelf_fsize(e.get(),ELF_T_SYM,1,EV_CURRENT);
+        if(!entry || sh.sh_entsize!=entry || sh.sh_size%entry || !stringsSection || !gelf_getshdr(stringsSection,&str) || str.sh_type!=SHT_STRTAB || !within(sh.sh_offset,sh.sh_size,st.st_size) || !within(str.sh_offset,str.sh_size,st.st_size) || str.sh_size>64*1024*1024 || sh.sh_size/entry>limit) {warn("Invalid static symbol table."); continue;}
+        auto* data=elf_getdata(sc,nullptr);
+        Elf_Data* indices=nullptr;
+        for(size_t j=0;j<staticSections;++j) {GElf_Shdr h{}; auto* c=elf_getscn(e.get(),j); if(c && gelf_getshdr(c,&h) && h.sh_type==SHT_SYMTAB_SHNDX && h.sh_link==si && within(h.sh_offset,h.sh_size,st.st_size)) {indices=elf_getdata(c,nullptr); break;}}
+
+        for(size_t i=1;i<sh.sh_size/entry && r.symbols.size()<limit;++i) {
+            GElf_Sym sym{}; if(!data || !gelf_getsym(data,i,&sym)){warn("Invalid static symbol."); break;}
+            Elf32_Word extended=0;
+            if(sym.st_shndx==SHN_XINDEX && (!indices || !gelf_getsymshndx(data,indices,i,&sym,&extended))) {warn("Invalid extended symbol index."); continue;}
+            auto type=GELF_ST_TYPE(sym.st_info),bind=GELF_ST_BIND(sym.st_info),vis=GELF_ST_VISIBILITY(sym.st_other);
+            if(type==STT_FILE || type==STT_SECTION || !sym.st_name) continue;
+            const char* name=elf_strptr(e.get(),sh.sh_link,sym.st_name);
+            if(!name){warn("Invalid static symbol name."); continue;}
+            Symbol x; x.originalName=name; if(x.originalName.empty()) continue;
+            int status=0; std::unique_ptr<char,decltype(&std::free)> dem(abi::__cxa_demangle(name,nullptr,nullptr,&status),&std::free);
+            x.demangledName=status==0 && dem?dem.get():x.originalName;
+            if(x.originalName.size()+x.demangledName.size()>staticBudget){warn("Symbol name memory limit reached."); break;}
+            staticBudget-=x.originalName.size()+x.demangledName.size();
+            x.imported=sym.st_shndx==SHN_UNDEF; x.value=sym.st_value; x.size=sym.st_size; x.symbolIndex=i; x.source="Static"; x.sectionIndex=sym.st_shndx==SHN_XINDEX?extended:sym.st_shndx;
+            x.binding=bind==STB_LOCAL?"Local":bind==STB_GLOBAL?"Global":bind==STB_WEAK?"Weak":bind==STB_GNU_UNIQUE?"GNU unique":"Unknown";
+            x.visibility=vis==STV_DEFAULT?"Default":vis==STV_PROTECTED?"Protected":vis==STV_HIDDEN?"Hidden":"Internal";
+            x.category=x.imported?"Imported":bind!=STB_LOCAL && (vis==STV_DEFAULT || vis==STV_PROTECTED)?"Public":"Internal";
+            x.type=type==STT_FUNC?"Function":type==STT_OBJECT?"Object":type==STT_TLS?"TLS":type==STT_GNU_IFUNC?"IFUNC":type==STT_NOTYPE?"No type":"Unknown ("+hex(type)+")";
+            r.symbols.push_back(std::move(x));
+        }
+    }
     std::vector<GElf_Phdr> loads; std::map<int64_t,uint64_t> tags;
     size_t n=0; elf_getphdrnum(e.get(),&n);
     if(n>65536) {warn("Too many program headers."); return r;}
@@ -350,17 +385,19 @@ SymbolAnalysisResult analyzeSymbols(const fs::path& path) {
     auto* data=elf_getdata_rawchunk(e.get(),symoff,count*entsize,ELF_T_SYM);
     auto* vers=tags.count(DT_VERSYM)?chunk(tags[DT_VERSYM],count*2,ELF_T_HALF):nullptr;
     if(tags.count(DT_VERSYM) && !vers) warn("Invalid symbol version table.");
-    size_t budget=256*1024*1024;
+    size_t budget=staticBudget;
     for(uint64_t i=1;data && i<count;++i){GElf_Sym s{}; if(!gelf_getsym(data,i,&s)){warn("Invalid dynamic symbol."); break;} auto bind=GELF_ST_BIND(s.st_info),type=GELF_ST_TYPE(s.st_info),vis=GELF_ST_VISIBILITY(s.st_other);
         if((bind!=STB_GLOBAL && bind!=STB_WEAK && bind!=STB_GNU_UNIQUE) || type==STT_SECTION || type==STT_FILE || (s.st_shndx!=SHN_UNDEF && (vis==STV_HIDDEN || vis==STV_INTERNAL))) continue;
-        DynamicSymbol x; x.originalName=name(s.st_name); if(x.originalName.empty()) continue;
+        Symbol x; x.originalName=name(s.st_name); if(x.originalName.empty()) continue;
         int status=0; std::unique_ptr<char,decltype(&std::free)> dem(abi::__cxa_demangle(x.originalName.c_str(),nullptr,nullptr,&status),&std::free); x.demangledName=status==0 && dem?dem.get():x.originalName;
         if(x.originalName.size()+x.demangledName.size()>budget){warn("Symbol name memory limit reached."); break;} budget-=x.originalName.size()+x.demangledName.size();
-        x.imported=s.st_shndx==SHN_UNDEF; x.value=s.st_value; x.size=s.st_size; x.symbolIndex=i;
+        x.imported=s.st_shndx==SHN_UNDEF; x.value=s.st_value; x.size=s.st_size; x.symbolIndex=i; x.sectionIndex=s.st_shndx;
         x.binding=bind==STB_GLOBAL?"Global":bind==STB_WEAK?"Weak":"GNU unique"; x.visibility=vis==STV_DEFAULT?"Default":vis==STV_PROTECTED?"Protected":vis==STV_HIDDEN?"Hidden":"Internal";
         x.type=type==STT_FUNC?"Function":type==STT_OBJECT?"Object":type==STT_TLS?"TLS":type==STT_GNU_IFUNC?"IFUNC":type==STT_NOTYPE?"No type":"Unknown ("+hex(type)+")";
         if(vers){auto v=static_cast<Elf64_Half*>(vers->d_buf)[i]; unsigned idx=v&0x7fff; if(idx>1){auto it=versions.find(idx); if(it!=versions.end()) x.version=it->second; else warn("Unknown symbol version index."); x.defaultVersion=!x.imported && !(v&0x8000);}}
-        r.symbols.push_back(std::move(x));
+        x.category=x.imported?"Imported":"Exported";
+        auto match=std::find_if(r.symbols.begin(),r.symbols.end(),[&](const Symbol& a){return a.source=="Static" && a.originalName==x.originalName && a.value==x.value && a.size==x.size && a.binding==x.binding && a.visibility==x.visibility && a.type==x.type && a.imported==x.imported && a.sectionIndex==x.sectionIndex;});
+        if(match!=r.symbols.end()){x.source="Both"; *match=std::move(x);} else if(r.symbols.size()<limit) r.symbols.push_back(std::move(x));
     }
     if(!data) warn("Cannot decode dynamic symbols.");
     return r;
