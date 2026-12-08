@@ -37,7 +37,7 @@ ViewerWidget::ViewerWidget(QWidget* parent) : QWidget(parent) {
     dependencies_->setEditTriggers(QAbstractItemView::NoEditTriggers); dependencies_->setUniformRowHeights(true);
     dl->addWidget(dependencies_); tabs_->addTab(depPage,"Dependencies");
     symbols_=new SymbolsWidget(tabs_); tabs_->addTab(symbols_,"Symbols");
-    connect(tabs_,&QTabWidget::currentChanged,this,[this](int tab){ if(tab==1) populateDependencies(); if(tab==2) symbols_->populate(); });
+    connect(tabs_,&QTabWidget::currentChanged,this,[this](int tab){ if(tab==1) populateDependencies(); if(tab==2 && current_ && current_->supportsSymbols) symbols_->populate(); });
     general_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(general_,&QWidget::customContextMenuRequested,this,[this](const QPoint& point){
         QMenu menu(this); auto* copy=menu.addAction("Copy selected properties");
@@ -72,6 +72,8 @@ bool ViewerWidget::load(const fs::path& path) {
     dependencyWarning_->clear(); dependencyWarning_->setToolTip({}); dependencyWarning_->setAccessibleDescription({}); dependencyWarning_->hide();
     // Keep the originally requested spelling in General even when analysis caches canonical paths.
     current_=analysis_.inspect(path);
+    tabs_->setTabVisible(1,current_->supportsDependencies);
+    tabs_->setTabVisible(2,current_->supportsSymbols);
     for(const auto& group:current_->groups) {
         auto* heading=new QTreeWidgetItem(general_,{q(group.title)});
         auto font=heading->font(0); font.setBold(true); heading->setFont(0,font);
@@ -87,7 +89,7 @@ bool ViewerWidget::load(const fs::path& path) {
     return current_->status!=AnalysisStatus::Unrecognized;
 }
 void ViewerWidget::populateDependencies() {
-    if(model_ || !current_) return;
+    if(model_ || !current_ || !current_->supportsDependencies) return;
     resolver_=std::make_unique<DependencyResolver>();
     if(!resolver_->cacheDiagnostic().empty()) showWarning(dependencyWarning_,q(resolver_->cacheDiagnostic()));
     model_=new DependenciesModel(analysis_,*resolver_,current_,this);

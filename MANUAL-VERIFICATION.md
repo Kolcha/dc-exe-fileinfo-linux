@@ -44,3 +44,10 @@ embedding, sizing, keyboard navigation, context-menu interaction and appearance
 inside a running Double Commander window still require live-host acceptance.**
 The implementation uses the reference plugin's embedding convention; no user
 Double Commander configuration was modified or plugin installed automatically.
+
+Tab applicability update: rebuilt the configured Qt 6 plugin and demo. An
+assertion-based offscreen Qt driver selected each optional tab, reloaded a
+compiled ET_REL object, a static executable, and a magic-only invalid ELF.
+It verified that unsupported files hide both tabs, reload selects General,
+and supported files restore both tabs even with no dynamic dependencies or
+symbols. Fixtures and the driver were kept under `/tmp/tab-*`.

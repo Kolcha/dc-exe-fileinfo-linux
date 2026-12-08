@@ -117,6 +117,7 @@ AnalysisResult ElfAnalyzer::inspect(const fs::path& path) const {
     const auto headerSize = gelf_fsize(&e, ELF_T_EHDR, 1, EV_CURRENT);
     if(!headerSize || eh.e_ehsize != headerSize) { fail("Invalid ELF header size."); return r; }
     r.elf = ElfLinking{{eh.e_ident[EI_CLASS], eh.e_ident[EI_DATA], eh.e_ident[EI_OSABI], eh.e_ident[EI_ABIVERSION], eh.e_machine, eh.e_type, eh.e_flags}, {}, {}, false};
+    r.supportsDependencies = r.supportsSymbols = eh.e_type == ET_EXEC || eh.e_type == ET_DYN;
     r.groups.push_back({"ELF", {{"Binary kind", "Unknown"}, {"ELF type", typeName(eh.e_type)}, {"Architecture", machineName(eh.e_machine)}, {"Bitness", gelf_getclass(&e) == ELFCLASS64 ? "64-bit" : "32-bit"}, {"Endianness", eh.e_ident[EI_DATA] == ELFDATA2LSB ? "Little endian" : "Big endian"}, {"OS ABI", abiName(eh.e_ident[EI_OSABI])}, {"ABI version", std::to_string(eh.e_ident[EI_ABIVERSION])}, {"Entry point", hex(eh.e_entry)}}});
     if(eh.e_type == ET_CORE) { r.kind="Core dump (unsupported)"; r.groups[1].properties[0].value=r.kind; r.status = AnalysisStatus::Unsupported; warn("ELF core dumps are not supported."); return r; }
     if(eh.e_type != ET_EXEC && eh.e_type != ET_DYN && eh.e_type != ET_REL) { r.status = AnalysisStatus::Unsupported; warn("Unsupported ELF object type."); return r; }

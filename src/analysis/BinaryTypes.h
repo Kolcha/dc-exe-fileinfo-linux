@@ -26,6 +26,9 @@ struct ElfLinking {
     bool noDefaultLib{};
 };
 struct AnalysisResult {
+    // Applicability is independent of result counts and later parsing diagnostics.
+    bool supportsDependencies{};
+    bool supportsSymbols{};
     BinaryFormat format{BinaryFormat::Unknown};
     AnalysisStatus status{AnalysisStatus::Unrecognized};
     fs::path path;
