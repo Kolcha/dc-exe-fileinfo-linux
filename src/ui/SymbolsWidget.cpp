@@ -19,6 +19,15 @@ namespace fileinfo {
 namespace {
 enum Column { SymbolName, Type, Binding, Version, Address, Size, Category, Source, Member, ColumnCount };
 QString q(const std::string& s){return QString::fromUtf8(s.data(),s.size());}
+QString categoryLabel(const QString& category) {
+    if(category=="All") return "🗂️ All";
+    if(category=="Exported") return "📤 Exported";
+    if(category=="Public") return "🌐 Public";
+    if(category=="Internal") return "🔒 Internal";
+    if(category=="Imported") return "📥 Imported";
+    if(category=="Undefined") return "❓ Undefined";
+    return category;
+}
 class Model final : public QAbstractTableModel {
 public:
     using QAbstractTableModel::QAbstractTableModel;
@@ -35,7 +44,7 @@ public:
         if(role==Qt::UserRole+3) return q(s.originalName);
         if(role==Qt::ToolTipRole) return q(s.originalName)+"\nVisibility: "+q(s.visibility)+ (s.memberName.empty()?QString():"\nMember: "+q(s.memberName)+" (offset "+QString::number(s.memberOffset)+")");
         if(role!=Qt::DisplayRole && role!=Qt::UserRole) return {};
-        switch(i.column()) {case Member:return q(s.memberName); case SymbolName:return q(demangle?s.demangledName:s.originalName); case Type:return q(s.type); case Binding:return q(s.binding); case Version:return (s.imported || s.version.empty()?QString():s.defaultVersion?QString("@@"):QString("@"))+q(s.version); case Address: return role==Qt::UserRole?QVariant::fromValue<qulonglong>(s.value):QVariant("0x"+QString::number(s.value,16)); case Size:return QVariant::fromValue<qulonglong>(s.size); case Category:return q(s.category); case Source:return q(s.source); } return {};
+        switch(i.column()) {case Member:return q(s.memberName); case SymbolName:return q(demangle?s.demangledName:s.originalName); case Type:return q(s.type); case Binding:return q(s.binding); case Version:return (s.imported || s.version.empty()?QString():s.defaultVersion?QString("@@"):QString("@"))+q(s.version); case Address: return role==Qt::UserRole?QVariant::fromValue<qulonglong>(s.value):QVariant("0x"+QString::number(s.value,16)); case Size:return QVariant::fromValue<qulonglong>(s.size); case Category:return role==Qt::DisplayRole?categoryLabel(q(s.category)):q(s.category); case Source:return q(s.source); } return {};
     }
     void refresh(){beginResetModel();endResetModel();}
 };
@@ -80,18 +89,18 @@ SymbolsWidget::SymbolsWidget(QWidget* parent):QWidget(parent),impl_(new Impl) {
     // Keep the small non-QObject holder tied to this widget's lifetime.
     connect(this,&QObject::destroyed,[p=impl_]{delete p;});
     auto& w=*impl_; auto* layout=new QVBoxLayout(this); auto* controls=new QHBoxLayout;
-    w.direction=new QComboBox(this); w.direction->addItems({"All","Exported","Public","Internal","Imported"}); w.search=new QLineEdit(this); w.search->setPlaceholderText("Filter symbol names"); w.demangle=new QCheckBox("Demangle",this); w.demangle->setChecked(true);
+    w.direction=new QComboBox(this); for(const auto* category : {"All","Exported","Public","Internal","Imported"}) w.direction->addItem(categoryLabel(category),QString(category)=="All"?QString():QString(category)); w.search=new QLineEdit(this); w.search->setPlaceholderText("Filter symbol names"); w.demangle=new QCheckBox("Demangle",this); w.demangle->setChecked(true);
     controls->addWidget(w.direction); controls->addWidget(w.search,1); controls->addWidget(w.demangle); layout->addLayout(controls);
     w.warning=new QLabel(this); w.warning->setTextFormat(Qt::PlainText); w.warning->setWordWrap(true); layout->addWidget(w.warning);
     w.model=new Model(this); w.proxy=new Proxy(this); w.proxy->setSourceModel(w.model); w.proxy->setSortRole(Qt::UserRole); w.proxy->setSortCaseSensitivity(Qt::CaseInsensitive);
     w.table=new QTableView(this); w.table->setModel(w.proxy); w.table->verticalHeader()->hide(); w.table->setSortingEnabled(true); w.table->sortByColumn(0,Qt::AscendingOrder); w.table->setSelectionBehavior(QAbstractItemView::SelectRows); w.table->setSelectionMode(QAbstractItemView::ExtendedSelection); w.table->setEditTriggers(QAbstractItemView::NoEditTriggers); w.table->horizontalHeader()->setSectionResizeMode(QHeaderView::Interactive); w.table->setColumnWidth(0,420); layout->addWidget(w.table);
     w.count=new QLabel(this); layout->addWidget(w.count);
     auto update=[this]{auto&w=*impl_; w.count->setText(QString("%1 symbols shown / %2 total%3").arg(w.proxy->rowCount()).arg(w.model->rowCount()).arg(w.model->rowCount()?"":" — No symbols"));};
-    connect(w.direction,&QComboBox::currentIndexChanged,this,[this,update](int i){auto&w=*impl_; w.proxy->category=i==4?QString("Imported"):i?w.direction->itemText(i):QString(); w.proxy->refresh(); w.updateColumns(); update();});
+    connect(w.direction,&QComboBox::currentIndexChanged,this,[this,update](int i){auto&w=*impl_; w.proxy->category=w.direction->itemData(i).toString(); w.proxy->refresh(); w.updateColumns(); update();});
     connect(w.search,&QLineEdit::textChanged,this,[this,update](const QString& s){impl_->proxy->query=s; impl_->proxy->refresh(); update();});
     connect(w.demangle,&QCheckBox::toggled,this,[this](bool b){impl_->model->demangle=b; impl_->model->refresh();});
     w.table->setContextMenuPolicy(Qt::CustomContextMenu); connect(w.table,&QWidget::customContextMenuRequested,this,[this](const QPoint& p){auto&w=*impl_; auto i=w.table->indexAt(p); if(i.isValid() && !w.table->selectionModel()->isSelected(i)) w.table->setCurrentIndex(i); QMenu menu(this); auto* copy=menu.addAction("Copy original symbol names"); if(menu.exec(w.table->viewport()->mapToGlobal(p))==copy){QStringList names; for(auto i:w.table->selectionModel()->selectedRows()) names<<i.data(Qt::UserRole+3).toString(); QApplication::clipboard()->setText(names.join('\n'));}});
 }
-void SymbolsWidget::reset(const fs::path& path){path_=path; loaded_=false; auto&w=*impl_; w.model->result={}; w.model->refresh(); w.direction->setItemText(4,archiveKind(path)!=0?"Undefined":"Imported"); w.summarize(); w.search->clear(); w.direction->setCurrentIndex(0); w.demangle->setChecked(true); w.warning->clear(); w.warning->setToolTip({}); w.count->clear(); w.table->clearSelection(); w.table->sortByColumn(SymbolName,Qt::AscendingOrder); w.updateColumns();}
-void SymbolsWidget::populate(){if(loaded_) return; loaded_=true; auto&w=*impl_; w.model->result=analyzeSymbols(path_); w.model->refresh(); w.direction->setItemText(4,w.model->result.fileKind==SymbolFileKind::Archive?"Undefined":"Imported"); w.summarize(); w.updateColumns(); QStringList diagnostics; for(auto& d:w.model->result.diagnostics) diagnostics<<q(d.message); w.warning->setText(diagnostics.empty()?"":"⚠ Symbol analysis has diagnostics. Hover for details."); w.warning->setToolTip(diagnostics.join('\n')); w.count->setText(QString("%1 symbols shown / %2 total%3").arg(w.proxy->rowCount()).arg(w.model->rowCount()).arg(w.model->rowCount()?"":" — No symbols"));}
+void SymbolsWidget::reset(const fs::path& path){path_=path; loaded_=false; auto&w=*impl_; w.model->result={}; w.model->refresh(); w.direction->setItemText(4,categoryLabel(archiveKind(path)!=0?"Undefined":"Imported")); w.summarize(); w.search->clear(); w.direction->setCurrentIndex(0); w.demangle->setChecked(true); w.warning->clear(); w.warning->setToolTip({}); w.count->clear(); w.table->clearSelection(); w.table->sortByColumn(SymbolName,Qt::AscendingOrder); w.updateColumns();}
+void SymbolsWidget::populate(){if(loaded_) return; loaded_=true; auto&w=*impl_; w.model->result=analyzeSymbols(path_); w.model->refresh(); w.direction->setItemText(4,categoryLabel(w.model->result.fileKind==SymbolFileKind::Archive?"Undefined":"Imported")); w.summarize(); w.updateColumns(); QStringList diagnostics; for(auto& d:w.model->result.diagnostics) diagnostics<<q(d.message); w.warning->setText(diagnostics.empty()?"":"⚠ Symbol analysis has diagnostics. Hover for details."); w.warning->setToolTip(diagnostics.join('\n')); w.count->setText(QString("%1 symbols shown / %2 total%3").arg(w.proxy->rowCount()).arg(w.model->rowCount()).arg(w.model->rowCount()?"":" — No symbols"));}
 }
