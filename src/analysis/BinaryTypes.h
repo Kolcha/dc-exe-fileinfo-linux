@@ -7,7 +7,7 @@
 
 namespace fileinfo {
 namespace fs = std::filesystem;
-enum class BinaryFormat { Unknown, ELF, PE };
+enum class BinaryFormat { Unknown, ELF, PE, Archive };
 enum class AnalysisStatus { Unrecognized, Complete, Partial, Unsupported, Error };
 enum class DiagnosticSeverity { Warning, Error };
 struct Diagnostic { DiagnosticSeverity severity; std::string message; };

@@ -89,7 +89,25 @@ std::optional<ElfIdentity> readElfIdentity(const fs::path& path) {
        eh.e_ehsize != gelf_fsize(elf.get(), ELF_T_EHDR, 1, EV_CURRENT)) return {};
     return ElfIdentity{eh.e_ident[EI_CLASS],eh.e_ident[EI_DATA],eh.e_ident[EI_OSABI],eh.e_ident[EI_ABIVERSION],eh.e_machine,eh.e_type,eh.e_flags};
 }
+int archiveKind(const fs::path& path) {
+    File f(path); char magic[8];
+    if(f.fd<0 || pread(f.fd,magic,8,0)!=8) return 0;
+    return !memcmp(magic,"!<arch>\n",8)?1:!memcmp(magic,"!<thin>\n",8)?2:0;
+}
+class ArchiveAnalyzer final : public BinaryAnalyzer {
+public:
+    AnalysisResult inspect(const fs::path& path) const override {
+        AnalysisResult r; r.path=path; r.format=BinaryFormat::Archive;
+        bool thin=archiveKind(path)==2; r.kind=thin?"Thin archive":"Static library archive";
+        r.status=thin?AnalysisStatus::Unsupported:AnalysisStatus::Complete; r.supportsSymbols=!thin;
+        std::error_code ec; r.size=fs::file_size(path,ec);
+        r.groups.push_back({"File",{{"Name",path.filename().string()},{"Requested path",path.string()},{"Format",r.kind}}});
+        if(thin) r.diagnostics.push_back({DiagnosticSeverity::Warning,"Thin archives are unsupported."});
+        return r;
+    }
+};
 std::unique_ptr<BinaryAnalyzer> createAnalyzer(const fs::path& p) {
+    if (archiveKind(p)) return std::make_unique<ArchiveAnalyzer>();
     if (isElf(p)) return std::make_unique<ElfAnalyzer>();
     return {};
 }
@@ -291,23 +309,24 @@ SymbolAnalysisResult analyzeSymbols(const fs::path& path) {
     File f(path); struct stat st{};
     if(f.fd<0 || fstat(f.fd,&st) || !S_ISREG(st.st_mode) || st.st_size<0 || elf_version(EV_CURRENT)==EV_NONE) {warn("Cannot open ELF file."); r.status=AnalysisStatus::Error; return r;}
     std::unique_ptr<Elf,ElfCloser> e(elf_begin(f.fd,ELF_C_READ,nullptr)); GElf_Ehdr eh{};
-    if(!e || !gelf_getehdr(e.get(),&eh)) {warn("Invalid ELF header."); return r;}
-    if(eh.e_type!=ET_DYN && eh.e_type!=ET_EXEC && eh.e_type!=ET_REL) {r.status=AnalysisStatus::Unsupported; return r;}
     // All traversal limits are independent of file size: one million symbols,
     // 65536 metadata records, 64 MiB strings, and 256 MiB total decoded names.
     constexpr uint64_t limit=1000000;
+    size_t staticBudget=256*1024*1024;
+    auto readStatic=[&](Elf* object, uint64_t objectSize) {
+        auto* saved=e.release(); e.reset(object);
     size_t staticSections=0; elf_getshdrnum(e.get(),&staticSections);
     if(staticSections>limit) { warn("Section limit exceeded."); staticSections=0; }
-    size_t staticBudget=256*1024*1024;
+
     for(size_t si=0;si<staticSections;++si) {
         auto* sc=elf_getscn(e.get(),si); GElf_Shdr sh{},str{};
         if(!sc || !gelf_getshdr(sc,&sh) || sh.sh_type!=SHT_SYMTAB) continue;
         auto* stringsSection=elf_getscn(e.get(),sh.sh_link);
         auto entry=gelf_fsize(e.get(),ELF_T_SYM,1,EV_CURRENT);
-        if(!entry || sh.sh_entsize!=entry || sh.sh_size%entry || !stringsSection || !gelf_getshdr(stringsSection,&str) || str.sh_type!=SHT_STRTAB || !within(sh.sh_offset,sh.sh_size,st.st_size) || !within(str.sh_offset,str.sh_size,st.st_size) || str.sh_size>64*1024*1024 || sh.sh_size/entry>limit) {warn("Invalid static symbol table."); continue;}
+        if(!entry || sh.sh_entsize!=entry || sh.sh_size%entry || !stringsSection || !gelf_getshdr(stringsSection,&str) || str.sh_type!=SHT_STRTAB || !within(sh.sh_offset,sh.sh_size,objectSize) || !within(str.sh_offset,str.sh_size,objectSize) || str.sh_size>64*1024*1024 || sh.sh_size/entry>limit) {warn("Invalid static symbol table."); continue;}
         auto* data=elf_getdata(sc,nullptr);
         Elf_Data* indices=nullptr;
-        for(size_t j=0;j<staticSections;++j) {GElf_Shdr h{}; auto* c=elf_getscn(e.get(),j); if(c && gelf_getshdr(c,&h) && h.sh_type==SHT_SYMTAB_SHNDX && h.sh_link==si && within(h.sh_offset,h.sh_size,st.st_size)) {indices=elf_getdata(c,nullptr); break;}}
+        for(size_t j=0;j<staticSections;++j) {GElf_Shdr h{}; auto* c=elf_getscn(e.get(),j); if(c && gelf_getshdr(c,&h) && h.sh_type==SHT_SYMTAB_SHNDX && h.sh_link==si && within(h.sh_offset,h.sh_size,objectSize)) {indices=elf_getdata(c,nullptr); break;}}
 
         for(size_t i=1;i<sh.sh_size/entry && r.symbols.size()<limit;++i) {
             GElf_Sym sym{}; if(!data || !gelf_getsym(data,i,&sym)){warn("Invalid static symbol."); break;}
@@ -330,6 +349,30 @@ SymbolAnalysisResult analyzeSymbols(const fs::path& path) {
             r.symbols.push_back(std::move(x));
         }
     }
+        e.release(); e.reset(saved);
+    };
+    if(e && elf_kind(e.get())==ELF_K_AR) {
+        Elf_Cmd cmd=ELF_C_READ;
+        for(size_t n=0;n<65536;++n) {
+            Elf* member=elf_begin(f.fd,cmd,e.get());
+            if(!member) { if(elf_errno()) warn("Cannot read archive member."); return r; }
+            auto* header=elf_getarhdr(member);
+            std::string name=header?header->ar_name:"";
+            auto offset=elf_getaroff(member);
+            GElf_Ehdr mh{};
+            if(header && elf_kind(member)==ELF_K_ELF && gelf_getehdr(member,&mh) && mh.e_type==ET_REL) {
+                auto first=r.symbols.size(); readStatic(member,header->ar_size);
+                for(size_t i=first;i<r.symbols.size();++i) {r.symbols[i].memberName=name; r.symbols[i].memberOffset=offset;}
+            } else if(name!="/" && name!="//" && name!="/SYM64/") warn("Unsupported archive member.");
+            cmd=elf_next(member); elf_end(member);
+            if(cmd==ELF_C_NULL) return r;
+            if(r.symbols.size()>=limit || !staticBudget) {warn("Archive symbol limit reached."); return r;}
+        }
+        warn("Archive member limit reached."); return r;
+    }
+    if(!e || !gelf_getehdr(e.get(),&eh)) {warn("Invalid ELF header."); return r;}
+    if(eh.e_type!=ET_DYN && eh.e_type!=ET_EXEC && eh.e_type!=ET_REL) {r.status=AnalysisStatus::Unsupported; return r;}
+    readStatic(e.get(),st.st_size);
     std::vector<GElf_Phdr> loads; std::map<int64_t,uint64_t> tags;
     size_t n=0; elf_getphdrnum(e.get(),&n);
     if(n>65536) {warn("Too many program headers."); return r;}

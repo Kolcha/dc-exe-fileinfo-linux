@@ -135,3 +135,5 @@ Symbols are cached only for the current viewer and reset when another file loads
 Category distinguishes dynamic exports, public static definitions, internal definitions, and undefined imports. Source identifies Dynamic, Static, or Both. Named matching entries are combined. Provider resolution, DWARF and disassembly are outside scope.
 Malformed metadata produces recoverable diagnostics; parsing is synchronous and
 bounded to one million displayed symbols.
+
+Ordinary GNU/System V static archives are supported by magic detection. The Symbols tab lists static ELF object symbols with their archive member names. Undefined symbols are per-object references, and values are section-relative. Thin archives are recognized but unsupported; BSD extended names, LTO interpretation and archive-wide symbol resolution are not supported.
